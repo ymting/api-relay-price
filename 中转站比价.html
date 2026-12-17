@@ -2379,7 +2379,9 @@ function offerTimeWindowsHtml(o){
   const active = currentTimeWindow(o);
   const now = info.tz ? tzNowParts(info.tz) : null;
   const cols = [['输入/M', 'input'], ['输出/M', 'output'], ['缓存读/M', 'cache_read'],
-    ['缓存写/M', 'cache_write'], ['缓存写1h/M', 'cache_write_1h'], ['单次', 'per_call']];
+    ['缓存写/M', 'cache_write'], ['缓存写1h/M', 'cache_write_1h']];
+  if (windows.some(w => w.cache_write_12h != null)) cols.push(['缓存写12h/M', 'cache_write_12h']);
+  cols.push(['单次', 'per_call']);
   const rows = windows.map(w => {
     const isNow = active === w;
     return `<tr${isNow ? ' class="time-now"' : ''}>
@@ -2404,8 +2406,49 @@ function offerTimeWindowsHtml(o){
 // 表达式形如 ((len < 272000)) ? (tier("base", p*2+c*10)) : (((len >= 272000)) ? ...)
 // 思路：递归拆三元树；条件是 len/p 与数字比较的记为一档，叶子 tier("标签", 线性系数) 还原单价；
 // hour()/weekday() 这类时间条件不展开，整体标记为分时计费。
-const TIER_FIELD_MAP = {p:'input', c:'output', cr:'cache_read', cc:'cache_write', cc1h:'cache_write_1h'};
+const TIER_FIELD_MAP = {p:'input', c:'output', cr:'cache_read', cc:'cache_write', cc1h:'cache_write_1h', cc12h:'cache_write_12h'};
 const TIER_NUMBER = '(?:[0-9]*\\.?[0-9]+(?:[eE][-+]?[0-9]+)?)';
+
+/** 从顶层乘积中提取 service_tier 动态倍率（仅认未指定时倍率为 1 的严格格式）。 */
+function extractServiceTierRules(expr){
+  if (!expr || typeof expr !== 'string') return [];
+  const text = tierUnwrap(expr);
+  const factors = [];
+  let buf = '', depth = 0, quote = null;
+  for (let i = 0; i < text.length; i++){
+    const ch = text[i];
+    if (quote){
+      buf += ch;
+      if (ch === quote && (i === 0 || text[i - 1] !== '\\')) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'"){ quote = ch; buf += ch; }
+    else if (ch === '(' || ch === '['){ depth++; buf += ch; }
+    else if (ch === ')' || ch === ']'){ depth--; buf += ch; }
+    else if (ch === '*' && depth === 0){ factors.push(buf.trim()); buf = ''; }
+    else { buf += ch; }
+  }
+  factors.push(buf.trim());
+  if (factors.length < 2) return [];
+  const re = new RegExp(`^param\\s*\\(\\s*(["'])service_tier\\1\\s*\\)\\s*==\\s*(["'])(priority|fast|ultrafast)\\2\\s*\\?\\s*(${TIER_NUMBER})\\s*:\\s*1(?:\\.0+)?$`);
+  const rules = [];
+  for (const part of factors.slice(1)){
+    const m = tierUnwrap(part).match(re);
+    if (!m) return [];
+    const mult = parseFloat(m[4]);
+    if (!Number.isFinite(mult) || mult < 0) return [];
+    rules.push({tier: m[3], multiplier: mult});
+  }
+  return rules;
+}
+
+function offerServiceTierRules(o){
+  if (!o || o.service_tier_basis !== 'unspecified') return [];
+  if (Array.isArray(o.service_tier_multipliers) && o.service_tier_multipliers.length){
+    return o.service_tier_multipliers;
+  }
+  return extractServiceTierRules(o.billing_expr);
+}
 
 function tierUnwrap(text){
   text = String(text || '').trim();
@@ -2552,6 +2595,7 @@ function tierExpandDefault(){
 // 展示价 = 档位系数 × 分组倍率，与主表行口径一致（token 类 USD/1M，按次 USD/request，再走 money() 汇率换算）。
 function offerTiersHtml(o){
   let rows = null, source = '';
+  const stRules = offerServiceTierRules(o);
   const iv = Array.isArray(o.pricing_intervals) ? o.pricing_intervals : [];
   if (iv.length > 1){
     source = '站点分档区间';
@@ -2562,6 +2606,7 @@ function offerTiersHtml(o){
       cache_read: it.cache_read_price != null ? it.cache_read_price * 1000000 : null,
       cache_write: it.cache_write_price != null ? it.cache_write_price * 1000000 : null,
       cache_write_1h: it.cache_write_1h_price != null ? it.cache_write_1h_price * 1000000 : null,
+      cache_write_12h: it.cache_write_12h_price != null ? it.cache_write_12h_price * 1000000 : null,
       per_call: it.per_request_price,
     }));
   } else if (o.billing_expr){
@@ -2569,17 +2614,22 @@ function offerTiersHtml(o){
     const tierExpr = o.service_tier_basis === 'unspecified' && o.billing_base_expr
       ? o.billing_base_expr : o.billing_expr;
     const parsed = parseBillingTiers(tierExpr);
-    if (parsed && parsed.kind === 'tiers' && parsed.tiers.length > 1){
+    if (parsed && parsed.kind === 'tiers' && (parsed.tiers.length > 1 || (parsed.tiers.length === 1 && stRules.length > 0))){
       source = o.service_tier_basis === 'unspecified' ? '未指定 service_tier 的计费表达式' : '计费表达式解析';
-      rows = parsed.tiers.map(t => Object.assign({label: tierCondLabel(t.conds)}, t.coeffs || {}, {per_call: t.per_call}));
+      rows = parsed.tiers.map(t => Object.assign({label: t.conds && t.conds.length ? tierCondLabel(t.conds) : '基础档位'}, t.coeffs || {}, {per_call: t.per_call}));
     }
   }
   if (!rows) return '';
   const r = o.group_ratio != null ? o.group_ratio : 1;
-  const cols = [['输入/M', 'input'], ['输出/M', 'output'], ['缓存读/M', 'cache_read'], ['缓存写/M', 'cache_write'], ['缓存写1h/M', 'cache_write_1h'], ['单次', 'per_call']];
+  const cols = [['输入/M', 'input'], ['输出/M', 'output'], ['缓存读/M', 'cache_read'], ['缓存写/M', 'cache_write'], ['缓存写1h/M', 'cache_write_1h']];
+  if (rows.some(row => row.cache_write_12h != null)) cols.push(['缓存写12h/M', 'cache_write_12h']);
+  cols.push(['单次', 'per_call']);
+  const stNote = stRules.length
+    ? `<div class="hint">服务等级动态倍率（在当前价格基础上乘算）：${stRules.map(x => `${escapeHtml(String(x.tier))} ×${escapeHtml(String(x.multiplier))}`).join('、')}</div>`
+    : '';
   return `<details class="tier-box"${tierExpandDefault() ? ' open' : ''} style="margin-top:8px;"><summary>分档价格（${escapeHtml(source)}，已乘分组倍率 ${escapeHtml(String(r))}）</summary>
     <div class="table-wrap"><table class="compact"><thead><tr><th>上下文档位</th>${cols.map(([h]) => `<th>${h}</th>`).join('')}</tr></thead>
-    <tbody>${rows.map(row => `<tr><td>${escapeHtml(row.label)}</td>${cols.map(([, k]) => `<td class="num">${row[k] != null ? money(row[k] * r) : '<span class="na">—</span>'}</td>`).join('')}</tr>`).join('')}</tbody></table></div></details>`;
+    <tbody>${rows.map(row => `<tr><td>${escapeHtml(row.label)}</td>${cols.map(([, k]) => `<td class="num">${row[k] != null ? money(row[k] * r) : '<span class="na">—</span>'}</td>`).join('')}</tr>`).join('')}</tbody></table></div>${stNote}</details>`;
 }
 
 function sortedOffers(model){
@@ -2871,7 +2921,13 @@ function buildDetail(model){
         keyHtml = `<span class="na">${a.keys_complete === false ? '未知' : '暂无'}</span>`;
       }
     }
-    const cacheTip = `缓存读 ${offerFieldPrice(o, 'cache_read') != null ? money(offerFieldPrice(o, 'cache_read')) : '—'} / 缓存写 ${offerFieldPrice(o, 'cache_write') != null ? money(offerFieldPrice(o, 'cache_write')) : '—'}`;
+    const c12h = offerFieldPrice(o, 'cache_write_12h');
+    const cacheTip = `缓存读 ${offerFieldPrice(o, 'cache_read') != null ? money(offerFieldPrice(o, 'cache_read')) : '—'} / 缓存写 ${offerFieldPrice(o, 'cache_write') != null ? money(offerFieldPrice(o, 'cache_write')) : '—'}`
+      + (c12h != null ? ` / 缓存写12h ${money(c12h)}` : '');
+    const stRules = offerServiceTierRules(o);
+    const stTip = stRules.length
+      ? `请求未指定 service_tier 时的价格（${stRules.map(x => `${x.tier} ×${x.multiplier}`).join('、')}）。`
+      : '请求未指定 service_tier 时的价格；其他服务等级可能有不同倍率。';
     const lowest = idx === 0 && priceIsRankable(o) && (o.input != null || o.per_call != null);
     return `
     <tr class="offer-row ${lowest ? 'lowest' : ''}" data-offer-index="${idx}" tabindex="0" aria-expanded="false" aria-controls="offerDetails${idx}">
@@ -2884,7 +2940,7 @@ function buildDetail(model){
       <td class="num">${num(offerFieldPrice(o, 'output'))}</td>
       <td class="num">${num(offerFieldPrice(o, 'per_call'))}</td>
       <td class="num" title="${escapeHtml(cacheTip)}">${o.group_ratio != null ? o.group_ratio : '—'}${o.ratio_estimated ? '*' : ''}</td>
-      <td>${o.dynamic && !offerTimeWindows(o) ? `<span class="tagmini" title="${escapeHtml(o.billing_expr || JSON.stringify({time_pricing:o.time_pricing, intervals:o.pricing_intervals, image_rate_independent:o.image_rate_independent, image_rate_multiplier:o.image_rate_multiplier}))}">动态</span>` : ''}${timeWindowBadge(o)}${o.service_tier_basis === 'unspecified' ? `<span class="tagmini" title="请求未指定 service_tier 时的价格；其他服务等级可能有不同倍率。">未指定服务等级</span>` : ''}${pricingCaveated(o) ? `<span class="tagmini" title="${escapeHtml(pricingPendingNote(o) || '价格口径存疑，仅供参考。')}">待确认 · 参考价</span>` : ''}${o.description ? `<span class="tagmini" title="${escapeHtml(o.description)}">说明</span>` : ''}</td>
+      <td>${o.dynamic && !offerTimeWindows(o) ? `<span class="tagmini" title="${escapeHtml(o.billing_expr || JSON.stringify({time_pricing:o.time_pricing, intervals:o.pricing_intervals, image_rate_independent:o.image_rate_independent, image_rate_multiplier:o.image_rate_multiplier}))}">动态</span>` : ''}${timeWindowBadge(o)}${o.service_tier_basis === 'unspecified' ? `<span class="tagmini" title="${escapeHtml(stTip)}">未指定服务等级</span>` : ''}${pricingCaveated(o) ? `<span class="tagmini" title="${escapeHtml(pricingPendingNote(o) || '价格口径存疑，仅供参考。')}">待确认 · 参考价</span>` : ''}${o.description ? `<span class="tagmini" title="${escapeHtml(o.description)}">说明</span>` : ''}</td>
     </tr><tr class="offer-expand" id="offerDetails${idx}" hidden><td colspan="10">${offerKeyDetails(o, idx)}</td></tr>`;
   }).join('');
 

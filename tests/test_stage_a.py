@@ -113,6 +113,32 @@ class TierTests(unittest.TestCase):
         self.assertEqual(result["service_tier_basis"], "unspecified")
         self.assertEqual(result["billing_base_expr"], base)
         self.assertEqual(result["billing_expr"], expr)
+        self.assertEqual(
+            result["service_tier_multipliers"],
+            [
+                {"tier": "priority", "multiplier": 2.0},
+                {"tier": "fast", "multiplier": 2.0},
+                {"tier": "ultrafast", "multiplier": 6.0},
+            ],
+        )
+
+    def test_cc12h_and_fixed_per_call_expressions_parse_with_group_ratio(self):
+        expr = ('((len < 272000)) ? (tier("base", p * 8 + c * 40 + cr * 0.4 + cc * 10 + cc12h * 20)) '
+                ': (tier("base", p * 16 + c * 60))')
+        parsed = fp.NewApiAdapter(SITE, ScriptedClient([])).parse({"group_ratio": {"ChatGPT-pro": .15}, "data": [{
+            "model_name": "gpt-6.3-astra", "quota_type": 0, "billing_mode": "tiered_expr",
+            "billing_expr": expr, "enable_groups": ["ChatGPT-pro"]}, {
+            "model_name": "gpt-image-2.6-flare", "quota_type": 0, "billing_mode": "tiered_expr",
+            "billing_expr": 'tier("base", fixed(0.04))', "enable_groups": ["ChatGPT-pro"]}]})
+        token_offer = next(o for o in parsed if o["model_raw"] == "gpt-6.3-astra")
+        self.assertTrue(token_offer["pricing_verified"])
+        self.assertAlmostEqual(token_offer["input"], 1.2)
+        self.assertAlmostEqual(token_offer["output"], 6.0)
+        self.assertAlmostEqual(token_offer["cache_write_12h"], 3.0)
+        fixed_offer = next(o for o in parsed if o["model_raw"] == "gpt-image-2.6-flare")
+        self.assertTrue(fixed_offer["pricing_verified"])
+        self.assertAlmostEqual(fixed_offer["per_call"], 0.006)
+        self.assertIsNone(fp.parse_tier_coefficients('tier("base", fixed(-0.04))'))
 
     def test_unknown_service_tier_factors_do_not_guess(self):
         base = '(tier("base", p*2+c*10))'

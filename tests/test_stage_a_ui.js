@@ -147,6 +147,8 @@ check('分时表渲染各时段价格并标出当前档位，跨零点时间显�
   const windows = [
     {label:'高峰', days:[1,2,3,4,5,6,7], day_label:'每天', start:540, end:720, wrap:false,
       multiplier:2, peak:true, input:3, output:9, per_call:null},
+    {label:'平段', days:[1,2,3,4,5,6,7], day_label:'每天', start:720, end:1080, wrap:false,
+      multiplier:1, peak:false, input:2, output:6, per_call:null},
     {label:'闲时', days:[1,2,3,4,5,6,7], day_label:'每天', start:1080, end:540, wrap:true,
       multiplier:1, peak:false, input:1.5, output:4.5, per_call:null}];
   const html = t.offerTimeWindowsHtml({price_windows:windows, time_windows:{tz:'Asia/Shanghai', windows}});
@@ -154,7 +156,7 @@ check('分时表渲染各时段价格并标出当前档位，跨零点时间显�
   assert.ok(html.includes('09:00–12:00'));
   assert.ok(html.includes('18:00–次日09:00'));
   assert.ok(html.includes('$3.00') && html.includes('$1.50'));
-  assert.ok(html.includes('当前'));      // 两段覆盖全天，必有一段命中当前时间
+  assert.ok(html.includes('当前'));      // 三段覆盖全天，必有一段命中当前时间
   assert.ok(html.includes('time-now'));
   assert.ok(!html.includes('undefined'));
 });
@@ -185,7 +187,27 @@ check('服务等级表达式仅展示已验证的未指定等级分档', () => {
   assert.ok(tiers.includes('未指定 service_tier 的计费表达式'));
   assert.ok(tiers.includes('$0.44'));
   assert.ok(tiers.includes('$0.88'));
+  assert.ok(tiers.includes('priority ×2'));
   assert.equal(t.offerTiersHtml({...priced,service_tier_basis:null}), '');
+});
+check('单档服务等级与 cc12h 缓存字段可展开展示', () => {
+  const singleBase = 'tier("base", p * 2 + c * 12 + cr * 0.2 + cc * 3.125)';
+  const singleRaw = `(${singleBase}) * (param("service_tier") == "priority" ? 2 : 1) * (param("service_tier") == "ultrafast" ? 6 : 1)`;
+  const singleHtml = t.offerTiersHtml({
+    ...offer, pricing_verified: true, service_tier_basis: 'unspecified',
+    billing_expr: singleRaw, billing_base_expr: singleBase, group_ratio: .15,
+    service_tier_multipliers: [{tier:'priority', multiplier:2}, {tier:'ultrafast', multiplier:6}],
+  });
+  assert.ok(singleHtml.includes('基础档位'));
+  assert.ok(singleHtml.includes('$0.30'));
+  assert.ok(singleHtml.includes('priority ×2'));
+  assert.ok(singleHtml.includes('ultrafast ×6'));
+  const cc12hHtml = t.offerTiersHtml({
+    group_ratio: .15,
+    billing_expr: '((len < 272000)) ? (tier("base", p * 8 + c * 40 + cr * 0.4 + cc * 10 + cc12h * 20)) : (tier("base", p * 16 + c * 60))',
+  });
+  assert.ok(cc12hHtml.includes('缓存写12h/M'));
+  assert.ok(cc12hHtml.includes('$3.00'));
 });
 // —— 全局设置：分档价格表是否默认展开 ——
 const tierOffer = {group_ratio: 2, billing_expr: '((len <= 200000)) ? (tier("≤200K", p * 2 + c * 6)) : (tier("200k_plus", p * 4 + c * 12))'};

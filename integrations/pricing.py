@@ -82,21 +82,32 @@ def _unwrap_expression(text: str) -> str:
     return text
 
 
-def _default_service_tier_base(expr: str) -> str | None:
-    """仅识别未指定 service_tier 时倍率为 1 的完整顶层乘积。"""
+def _parse_service_tier_expr(expr: str) -> tuple[str, list[dict]] | None:
+    """仅识别未指定 service_tier 时倍率为 1 的完整顶层乘积，并返回各等级倍率列表。"""
     factors = _split_top_level(_unwrap_expression(expr), "*")
     if len(factors) < 2:
         return None
     condition = re.compile(
-        r'''param\s*\(\s*(["'])service_tier\1\s*\)\s*==\s*(["'])(?:priority|fast|ultrafast)\2\s*\?\s*'''
+        r'''param\s*\(\s*(["'])service_tier\1\s*\)\s*==\s*(["'])(priority|fast|ultrafast)\2\s*\?\s*'''
         r'''([0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?)\s*:\s*1(?:\.0+)?\s*'''
     )
+    rules: list[dict] = []
     for part in factors[1:]:
         match = condition.fullmatch(_unwrap_expression(part))
-        if not match or not math.isfinite(float(match[3])):
+        if not match:
             return None
+        mult = float(match[4])
+        if not math.isfinite(mult) or mult < 0:
+            return None
+        rules.append({"tier": match[3], "multiplier": mult})
     # 不支持的表达式不可截取局部；基础式也必须由调用方完整解析。
-    return factors[0].strip()
+    return factors[0].strip(), rules
+
+
+def _default_service_tier_base(expr: str) -> str | None:
+    """仅识别未指定 service_tier 时倍率为 1 的完整顶层乘积。"""
+    parsed = _parse_service_tier_expr(expr)
+    return parsed[0] if parsed else None
 
 
 def parse_tier_coefficients(expr: str) -> dict | None:
@@ -159,9 +170,20 @@ def parse_tier_coefficients(expr: str) -> dict | None:
         body = inner[1]
     result: dict[str, float] = {}
     number = r"(?:[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?)"
+    fixed_match = re.fullmatch(rf"\s*fixed\s*\(\s*({number})\s*\)\s*", body)
+    if fixed_match:
+        val = float(fixed_match[1])
+        return {"per_call": val} if math.isfinite(val) and val >= 0 else None
     variable = r"[a-z_][a-z0-9_]*"
     term = re.compile(rf"\s*(?:({variable})\s*\*\s*({number})|({number})\s*\*\s*({variable}))\s*")
-    field_map = {"p": "input", "c": "output", "cr": "cache_read", "cc": "cache_write", "cc1h": "cache_write_1h"}
+    field_map = {
+        "p": "input",
+        "c": "output",
+        "cr": "cache_read",
+        "cc": "cache_write",
+        "cc1h": "cache_write_1h",
+        "cc12h": "cache_write_12h",
+    }
     # 逐项完整匹配，避免从非线性表达式中捡出部分系数并误报价格。
     for item in re.split(r"(?<![eE])\+", body):
         match = term.fullmatch(item)
@@ -188,7 +210,7 @@ def parse_tier_coefficients(expr: str) -> dict | None:
 # 逐格求值，得到每一格的价格，再把同价且相邻的小时合并成窗口。
 # 表达式仍然只按白名单语法解析（不给远端表达式任何执行机会），未知函数一律放弃并保持原「参考价」口径。
 
-FIELDS_ORDER = ("input", "output", "cache_read", "cache_write", "cache_write_1h")
+FIELDS_ORDER = ("input", "output", "cache_read", "cache_write", "cache_write_1h", "cache_write_12h")
 WEEKDAY_NAMES = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 
 # 显式引用时区的两种函数；两者混用时区说明站点自己在跨时区算，不猜
@@ -228,7 +250,14 @@ class _Price:
         return _Price(merged, self.call + other.call)
 
 
-_VAR_FIELDS = {"p": "input", "c": "output", "cr": "cache_read", "cc": "cache_write", "cc1h": "cache_write_1h"}
+_VAR_FIELDS = {
+    "p": "input",
+    "c": "output",
+    "cr": "cache_read",
+    "cc": "cache_write",
+    "cc1h": "cache_write_1h",
+    "cc12h": "cache_write_12h",
+}
 _UNIT_FIELDS = {
     "input_tokens": "input",
     "output_tokens": "output",
@@ -853,18 +882,21 @@ def parse_newapi_pricing(site: dict, payload: dict) -> dict:
                     else:
                         offer["pricing_verified"] = bool(coeffs)
                         offer["pricing_basis"] = "len=0" if coeffs else "unknown_expression"
-                        base_expr = _default_service_tier_base(expr) if coeffs else None
-                        if base_expr:
-                            # 默认报价不包含 priority / fast / ultrafast 的附加倍率。
+                        service_tier = _parse_service_tier_expr(expr) if coeffs else None
+                        if service_tier:
+                            # 默认报价不包含 priority / fast / ultrafast 的附加倍率，但保留各档倍率供展示。
                             offer["service_tier_basis"] = "unspecified"
-                            offer["billing_base_expr"] = base_expr
+                            offer["billing_base_expr"] = service_tier[0]
+                            offer["service_tier_multipliers"] = service_tier[1]
                         coeffs = coeffs or {}
                         offer["input"] = coeffs.get("input")
                         offer["output"] = coeffs.get("output")
                         offer["cache_read"] = coeffs.get("cache_read")
                         offer["cache_write"] = coeffs.get("cache_write")
                         offer["cache_write_1h"] = coeffs.get("cache_write_1h")
-                        for key in ("input", "output", "cache_read", "cache_write", "cache_write_1h"):
+                        offer["cache_write_12h"] = coeffs.get("cache_write_12h")
+                        offer["per_call"] = coeffs.get("per_call")
+                        for key in ("input", "output", "cache_read", "cache_write", "cache_write_1h", "cache_write_12h", "per_call"):
                             if offer[key] is not None:
                                 offer[key] = offer[key] * ratio
                 else:
@@ -881,7 +913,7 @@ def parse_newapi_pricing(site: dict, payload: dict) -> dict:
 
             if not math.isfinite(ratio) or ratio < 0 or any(
                     offer.get(key) is not None and (not math.isfinite(offer[key]) or offer[key] < 0)
-                    for key in ("input", "output", "per_call", "cache_read", "cache_write", "cache_write_1h")):
+                    for key in ("input", "output", "per_call", "cache_read", "cache_write", "cache_write_1h", "cache_write_12h")):
                 raise FetchError("价格或倍率无效")
             offers.append(offer)
     return {"offers": offers, "groups": groups_data, "raw_model_count": len(payload.get("data") or [])}
