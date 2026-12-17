@@ -46,7 +46,10 @@ window.fetch=async(url,init={})=>{
     delete s.auth[k];
    }); delete s.secret_actions;
   });result={ok:true,sites:qaSites};
- }else if(route.endsWith('/settings')){qaSettings=body.settings;result={ok:true,settings:qaSettings};}
+ }else if(route.endsWith('/settings')){
+  if(window.qaFailNextSettings){window.qaFailNextSettings=false;return {ok:false,status:500,json:async()=>({ok:false,error:'mock save failure'})};}
+  qaSettings=body.settings;result={ok:true,settings:qaSettings};
+ }
  else if(route.endsWith('/accounts')){
   window.qaAccountPolls=(window.qaAccountPolls||0)+1;
   const running=qaAccountPolls===1;
@@ -191,6 +194,45 @@ document.addEventListener('DOMContentLoaded',async()=>{
   await refresh;
   check('后续轮询补齐慢站并保留快站结果',state.accounts.find(a=>a.site==='a').quota_usd===5
        &&state.accounts.find(a=>a.site==='b').quota_usd===9&&document.getElementById('acctMsg').textContent.includes('已刷新 2 个站点'));
+  // —— 主界面常用模型拖拽排序 ——
+  closeSide();closeDrawer();
+  state.models=[
+    {key:'m-alpha',display:'Alpha Model',by_site:{a:{input:1,output:2}},offer_count:1,min_input:1,min_output:2},
+    {key:'m-beta',display:'Beta Model',by_site:{a:{input:2,output:4}},offer_count:1,min_input:2,min_output:4},
+    {key:'m-gamma',display:'Gamma Model',by_site:{a:{input:3,output:6}},offer_count:1,min_input:3,min_output:6},
+  ];
+  state.favorites=['m-alpha','m-beta','m-gamma'];
+  renderFavorites();
+  const favOrder=()=>[...document.querySelectorAll('#favGrid .fav-card')].map(c=>c.dataset.key);
+  const favCard=k=>document.querySelector(`#favGrid .fav-card[data-key="${k}"]`);
+  const fireDrag=(el,type)=>{const ev=new Event(type,{bubbles:true,cancelable:true});ev.dataTransfer={effectAllowed:'all',dropEffect:'none',setData(){}};el.dispatchEvent(ev);};
+  check('多张常用模型卡启用拖拽并显示提示',favOrder().join(',')==='m-alpha,m-beta,m-gamma'&&favCard('m-alpha').draggable===true&&!!favCard('m-alpha').querySelector('.fav-grip')&&document.getElementById('favDragTip').style.display!=='none');
+  const setCallsBeforeDrag=qaCalls.filter(c=>c.route.endsWith('/settings')).length;
+  fireDrag(favCard('m-alpha'),'dragstart');
+  fireDrag(favCard('m-gamma'),'dragover');
+  fireDrag(favCard('m-gamma'),'drop');
+  fireDrag(favCard('m-alpha'),'dragend');
+  await until(()=>qaCalls.filter(c=>c.route.endsWith('/settings')).length>setCallsBeforeDrag&&document.getElementById('favSaveStatus').textContent.includes('已保存'));
+  check('拖拽放手后主界面与服务端配置同步更新顺序',favOrder().join(',')==='m-beta,m-gamma,m-alpha'&&qaSettings.favorite_models.join(',')==='m-beta,m-gamma,m-alpha');
+  // 取消拖拽（dragend 无 drop）应恢复原顺序且不发请求
+  const setCallsBeforeCancel=qaCalls.filter(c=>c.route.endsWith('/settings')).length;
+  fireDrag(favCard('m-gamma'),'dragstart');
+  fireDrag(favCard('m-beta'),'dragover');
+  fireDrag(favCard('m-gamma'),'dragend');
+  check('取消拖拽恢复原顺序且不触发保存',favOrder().join(',')==='m-beta,m-gamma,m-alpha'&&qaCalls.filter(c=>c.route.endsWith('/settings')).length===setCallsBeforeCancel);
+  // 服务端保存失败时回滚顺序并给出提示
+  window.qaFailNextSettings=true;
+  const setCallsBeforeFail=qaCalls.filter(c=>c.route.endsWith('/settings')).length;
+  fireDrag(favCard('m-alpha'),'dragstart');
+  fireDrag(favCard('m-beta'),'dragover');
+  fireDrag(favCard('m-beta'),'drop');
+  fireDrag(favCard('m-alpha'),'dragend');
+  await until(()=>qaCalls.filter(c=>c.route.endsWith('/settings')).length>setCallsBeforeFail&&document.getElementById('favSaveStatus').textContent.includes('保存失败'));
+  check('排序保存失败时自动回滚到拖动前顺序',favOrder().join(',')==='m-beta,m-gamma,m-alpha'&&state.favorites.join(',')==='m-beta,m-gamma,m-alpha');
+  // 只有 1 个常用模型时禁用拖拽与提示
+  state.favorites=['m-alpha'];
+  renderFavorites();
+  check('仅一个常用模型时不启用拖拽',favCard('m-alpha').draggable===false&&document.getElementById('favDragTip').style.display==='none');
   check('No script errors',qaErrors.length===0);
   document.body.dataset.qa='PASS';
  }catch(e){results.push({error:String(e.stack||e)});document.body.dataset.qa='FAIL';}

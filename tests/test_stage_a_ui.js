@@ -12,7 +12,7 @@ global.alert = () => {};
 global.fetch = async () => {throw new Error('This test must not use network');};
 const source = fs.readFileSync(path.join(__dirname, '..', '中转站比价.html'), 'utf8');
 const script = source.match(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/)[1];
-new Function(script + '\nwindow.testA={state,rechargeOf,acctCardHtml,acctSummaryHtml,buildDetail,groupStateFor,siteCardHtml,modelHealthFor,groupHealthFor,healthBadge,accountFeatureIssues,topupRecordsHtml,parseBillingTiers,tierCondLabel,offerTiersHtml,currentTimeWindow,offerFieldPrice,offerTimeWindowsHtml,timeWindowBadge,sortedOffers,windowSpanLabel,detectServer,isFilePage};')();
+new Function(script + '\nwindow.testA={state,rechargeOf,acctCardHtml,acctSummaryHtml,buildDetail,groupStateFor,siteCardHtml,modelHealthFor,groupHealthFor,healthBadge,accountFeatureIssues,topupRecordsHtml,parseBillingTiers,tierCondLabel,offerTiersHtml,currentTimeWindow,offerFieldPrice,offerTimeWindowsHtml,timeWindowBadge,sortedOffers,windowSpanLabel,detectServer,isFilePage,mergeFavoriteOrder,sameStringOrder};')();
 const t = window.testA;
 t.state.currency = 'USD';
 t.state.accounts = [];
@@ -445,6 +445,19 @@ check('接口调用不自带 /api 前缀（state.apiBase 已含）', () => {
   // apiGet/apiPost 都会拼 state.apiBase（默认 '/api'），多写一层就变成 /api/api/xxx → 404。
   const bad = [...source.matchAll(/api(?:Get|Post)\(\s*'(\/api\/[^']*)'/g)].map(m => m[1]);
   assert.deepEqual(bad, [], '这些调用会拼成 /api/api/...：' + bad.join(', '));
+});
+
+check('常用模型拖拽排序合并保留暂不可见的已收藏模型', () => {
+  assert.deepEqual(
+    t.mergeFavoriteOrder(['gpt-4o', 'hidden-model', 'claude-sonnet', 'deepseek'], ['claude-sonnet', 'deepseek', 'gpt-4o']),
+    ['claude-sonnet', 'hidden-model', 'deepseek', 'gpt-4o']
+  );
+  assert.deepEqual(
+    t.mergeFavoriteOrder(['a', 'b', 'c'], ['c', 'a', 'b']),
+    ['c', 'a', 'b']
+  );
+  assert.equal(t.sameStringOrder(['a', 'b'], ['a', 'b']), true);
+  assert.equal(t.sameStringOrder(['a', 'b'], ['b', 'a']), false);
 });
 
 // —— 连接策略（B5）：http 页面只认同源；file:// 只做无凭据探活 ——

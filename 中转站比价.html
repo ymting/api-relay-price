@@ -141,17 +141,34 @@ select:focus,input:focus{border-color:var(--accent); box-shadow:0 0 0 3px var(--
   background:var(--panel); border:1px solid var(--border); border-radius:var(--radius);
   box-shadow:var(--shadow); padding:14px 16px 16px; margin-bottom:14px;
 }
-.fav-head{display:flex; align-items:center; gap:10px; margin-bottom:12px;}
+.fav-head{display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:12px;}
 .fav-head h2{font-size:15px; margin:0;}
 .fav-head .cnt{font-size:12px; color:var(--text-3);}
+.fav-tip{font-size:12px; color:var(--text-3);}
+.fav-save-status{font-size:12px; color:var(--text-3);}
+.fav-save-status.fav-status-ok{color:var(--green);}
+.fav-save-status.fav-status-err{color:var(--red);}
 .fav-head .spacer{margin-left:auto;}
 .fav-grid{display:grid; grid-template-columns:repeat(auto-fill,minmax(250px,1fr)); gap:10px;}
 .fav-card{
   border:1px solid var(--border); border-radius:10px; padding:11px 12px; cursor:pointer;
-  background:var(--panel-soft); transition:border-color .12s, transform .12s;
+  background:var(--panel-soft); transition:border-color .12s, transform .12s, opacity .12s;
 }
 .fav-card:hover{border-color:var(--accent); transform:translateY(-1px);}
-.fav-card .n{font-weight:600; font-size:13.5px; word-break:break-all; margin-bottom:6px;}
+.fav-card:focus-visible{outline:2px solid var(--accent); outline-offset:2px;}
+.fav-grid.fav-grid-dragging .fav-card:hover{transform:none;}
+.fav-card.fav-dragging{
+  opacity:.42; border-style:dashed; border-color:var(--accent);
+  background:var(--accent-soft); transform:none;
+}
+.fav-card-top{display:flex; align-items:flex-start; justify-content:space-between; gap:8px; margin-bottom:6px;}
+.fav-card .n{font-weight:600; font-size:13.5px; word-break:break-all; margin-bottom:0; min-width:0;}
+.fav-grip{
+  flex:none; font-size:13px; line-height:1; letter-spacing:-1px; color:var(--text-3);
+  padding:2px 4px; border-radius:4px; cursor:grab; user-select:none; opacity:.7; touch-action:none;
+}
+.fav-card:hover .fav-grip{opacity:1; color:var(--accent);}
+.fav-card.fav-dragging .fav-grip{cursor:grabbing;}
 .fav-prices{display:flex; gap:14px; flex-wrap:wrap;}
 .fav-prices .v{font-size:15px; font-weight:600; font-variant-numeric:tabular-nums;}
 .fav-prices .l{font-size:11px; color:var(--text-3); display:block;}
@@ -598,6 +615,8 @@ div.warn{color:var(--amber); font-size:12.5px; background:var(--amber-soft); bor
       <div class="fav-head">
         <h2>常用模型</h2>
         <span class="cnt" id="favCount"></span>
+        <span class="tip-inline fav-tip" id="favDragTip" style="display:none;">拖动卡片可调整顺序</span>
+        <span class="fav-save-status" id="favSaveStatus" role="status" aria-live="polite"></span>
         <span class="spacer"></span>
         <button class="btn btn-sm" id="btnFav2">配置常用模型</button>
       </div>
@@ -1756,20 +1775,310 @@ function cardHtml(m){
 /* ==========================================================================
    常用模型专区
    ========================================================================== */
+let favDragState = null;
+let favSuppressClickUntil = 0;
+let favOrderVersion = 0;
+let favPendingRender = false;
+let favStatusTimer = null;
+
+/**
+ * 将主界面可见常用模型的拖拽新顺序合并回完整列表。
+ * 若当前快照暂缺某些已收藏模型，这些不可见项会保留在原有相对槽位中，不会被误删。
+ */
+function mergeFavoriteOrder(currentFavorites, visibleOrder){
+  const current = Array.isArray(currentFavorites) ? currentFavorites.map(String) : [];
+  const nextVisible = Array.isArray(visibleOrder) ? visibleOrder.map(String) : [];
+  if (!nextVisible.length) return current.slice();
+  const visibleSet = new Set(nextVisible);
+  const result = [];
+  let vi = 0;
+  for (const key of current){
+    if (visibleSet.has(key)){
+      if (vi < nextVisible.length) result.push(nextVisible[vi++]);
+    } else {
+      result.push(key);
+    }
+  }
+  while (vi < nextVisible.length) result.push(nextVisible[vi++]);
+  return result;
+}
+
+function sameStringOrder(a, b){
+  return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => v === b[i]);
+}
+
+function moveFavCardInGrid(grid, draggedEl, targetEl){
+  if (!grid || !draggedEl || !targetEl || draggedEl === targetEl) return false;
+  const cards = [...grid.querySelectorAll('.fav-card')];
+  const fromIdx = cards.indexOf(draggedEl);
+  const toIdx = cards.indexOf(targetEl);
+  if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return false;
+  if (fromIdx < toIdx){
+    grid.insertBefore(draggedEl, targetEl.nextSibling);
+  } else {
+    grid.insertBefore(draggedEl, targetEl);
+  }
+  return true;
+}
+
+function setFavStatus(text, kind='', autoClearMs=0){
+  const el = document.getElementById('favSaveStatus');
+  if (!el) return;
+  if (favStatusTimer){ clearTimeout(favStatusTimer); favStatusTimer = null; }
+  el.textContent = text || '';
+  el.className = 'fav-save-status' + (kind ? ` fav-status-${kind}` : '');
+  if (autoClearMs > 0 && text){
+    favStatusTimer = setTimeout(() => {
+      favStatusTimer = null;
+      const cur = document.getElementById('favSaveStatus');
+      if (cur && cur.textContent === text){
+        cur.textContent = '';
+        cur.className = 'fav-save-status';
+      }
+    }, autoClearMs);
+  }
+}
+
+async function commitFavoriteOrder(nextFavorites, prevFavorites){
+  const version = ++favOrderVersion;
+  state.favorites = nextFavorites.slice();
+  try { localStorage.setItem('rp.favorites', JSON.stringify(state.favorites)); } catch(_){}
+  if (state.mode !== 'server'){
+    setFavStatus('已调整显示顺序（仅保存在当前浏览器）', 'ok', 2500);
+    return;
+  }
+  setFavStatus('正在保存排序…', 'pending');
+  try {
+    await persistSettings({favorite_models: state.favorites});
+    if (version === favOrderVersion){
+      setFavStatus('排序已保存', 'ok', 2000);
+    }
+  } catch (e) {
+    // 仅当期间未产生新的排序提交时才回滚，避免覆盖用户后续拖拽结果
+    if (version === favOrderVersion){
+      state.favorites = prevFavorites.slice();
+      try { localStorage.setItem('rp.favorites', JSON.stringify(state.favorites)); } catch(_){}
+      renderFavorites();
+      setFavStatus(`排序保存失败：${e && e.message ? e.message : '请求失败'}`, 'err');
+    }
+  }
+}
+
+function finishFavDragClasses(grid){
+  if (!grid) return;
+  grid.classList.remove('fav-grid-dragging');
+  grid.querySelectorAll('.fav-card.fav-dragging').forEach(c => c.classList.remove('fav-dragging'));
+}
+
+function bindFavoriteGridEvents(grid){
+  if (!grid || !grid.dataset || grid.dataset.favBound === '1') return;
+  grid.dataset.favBound = '1';
+
+  grid.addEventListener('click', e => {
+    if (Date.now() < favSuppressClickUntil) return;
+    const card = e.target && e.target.closest ? e.target.closest('.fav-card') : null;
+    if (!card || !grid.contains(card)) return;
+    openModelDetail(card.dataset.key);
+  });
+
+  grid.addEventListener('keydown', e => {
+    const card = e.target && e.target.closest ? e.target.closest('.fav-card') : null;
+    if (!card || !grid.contains(card)) return;
+    if (e.key === 'Enter' || e.key === ' '){
+      e.preventDefault();
+      openModelDetail(card.dataset.key);
+      return;
+    }
+    if (!e.altKey || (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight')) return;
+    const cards = [...grid.querySelectorAll('.fav-card')];
+    const idx = cards.indexOf(card);
+    const nextIdx = e.key === 'ArrowLeft' ? idx - 1 : idx + 1;
+    if (idx < 0 || nextIdx < 0 || nextIdx >= cards.length) return;
+    e.preventDefault();
+    if (!moveFavCardInGrid(grid, card, cards[nextIdx])) return;
+    card.focus({preventScroll:true});
+    const visibleOrder = [...grid.querySelectorAll('.fav-card')].map(c => c.dataset.key);
+    const prevFavs = (state.favorites || []).slice();
+    const nextFavs = mergeFavoriteOrder(prevFavs, visibleOrder);
+    if (!sameStringOrder(prevFavs, nextFavs)){
+      void commitFavoriteOrder(nextFavs, prevFavs);
+    }
+  });
+
+  grid.addEventListener('dragstart', e => {
+    const card = e.target && e.target.closest ? e.target.closest('.fav-card') : null;
+    if (!card || !grid.contains(card)) return;
+    const cards = [...grid.querySelectorAll('.fav-card')];
+    if (cards.length < 2){ e.preventDefault(); return; }
+    favDragState = {
+      mode: 'dnd',
+      key: card.dataset.key,
+      el: card,
+      initialOrder: cards.map(c => c.dataset.key),
+      lastSwappedTarget: null,
+      lastSwapAt: 0,
+      dropped: false,
+    };
+    card.classList.add('fav-dragging');
+    grid.classList.add('fav-grid-dragging');
+    if (e.dataTransfer){
+      e.dataTransfer.effectAllowed = 'move';
+      try { e.dataTransfer.setData('text/plain', card.dataset.key || ''); } catch(_){}
+    }
+  });
+
+  grid.addEventListener('dragover', e => {
+    if (!favDragState || favDragState.mode !== 'dnd') return;
+    e.preventDefault();
+    if (e.dataTransfer){
+      try { e.dataTransfer.dropEffect = 'move'; } catch(_){}
+    }
+    const target = e.target && e.target.closest ? e.target.closest('.fav-card') : null;
+    if (!target || target === favDragState.el || !grid.contains(target)) return;
+    const now = Date.now();
+    // 行高变化引发的瞬时重排可能连续触发同一目标的 dragover，用短暂冷却防止卡片抖动回弹
+    if (target === favDragState.lastSwappedTarget && (now - favDragState.lastSwapAt) < 80) return;
+    if (moveFavCardInGrid(grid, favDragState.el, target)){
+      favDragState.lastSwappedTarget = target;
+      favDragState.lastSwapAt = now;
+    }
+  });
+
+  grid.addEventListener('drop', e => {
+    if (!favDragState || favDragState.mode !== 'dnd') return;
+    e.preventDefault();
+    const target = e.target && e.target.closest ? e.target.closest('.fav-card') : null;
+    if (target && target !== favDragState.el && target !== favDragState.lastSwappedTarget && grid.contains(target)){
+      moveFavCardInGrid(grid, favDragState.el, target);
+    }
+    favDragState.dropped = true;
+    favSuppressClickUntil = Date.now() + 250;
+    const visibleOrder = [...grid.querySelectorAll('.fav-card')].map(c => c.dataset.key);
+    const prevFavs = (state.favorites || []).slice();
+    const nextFavs = mergeFavoriteOrder(prevFavs, visibleOrder);
+    finishFavDragClasses(grid);
+    favDragState = null;
+    if (!sameStringOrder(prevFavs, nextFavs)){
+      void commitFavoriteOrder(nextFavs, prevFavs);
+    }
+    if (favPendingRender){
+      favPendingRender = false;
+      renderFavorites();
+    }
+  });
+
+  grid.addEventListener('dragend', () => {
+    finishFavDragClasses(grid);
+    if (!favDragState || favDragState.mode !== 'dnd') return;
+    const wasCancelled = !favDragState.dropped;
+    favSuppressClickUntil = Date.now() + 250;
+    favDragState = null;
+    if (wasCancelled || favPendingRender){
+      favPendingRender = false;
+      renderFavorites();
+    }
+  });
+
+  // 触控/笔设备不支持 HTML5 拖拽时，允许按住抓手拖动排序
+  grid.addEventListener('pointerdown', e => {
+    if (e.pointerType === 'mouse' || favDragState) return;
+    const grip = e.target && e.target.closest ? e.target.closest('.fav-grip') : null;
+    const card = grip && grip.closest ? grip.closest('.fav-card') : null;
+    if (!card || !grid.contains(card)) return;
+    const cards = [...grid.querySelectorAll('.fav-card')];
+    if (cards.length < 2) return;
+    e.preventDefault();
+    favDragState = {
+      mode: 'touch',
+      pointerId: e.pointerId,
+      key: card.dataset.key,
+      el: card,
+      initialOrder: cards.map(c => c.dataset.key),
+      lastSwappedTarget: null,
+      lastSwapAt: 0,
+      moved: false,
+    };
+    card.classList.add('fav-dragging');
+    grid.classList.add('fav-grid-dragging');
+    try { grip.setPointerCapture(e.pointerId); } catch(_){}
+  });
+
+  grid.addEventListener('pointermove', e => {
+    if (!favDragState || favDragState.mode !== 'touch' || e.pointerId !== favDragState.pointerId) return;
+    e.preventDefault();
+    const hit = document.elementFromPoint(e.clientX, e.clientY);
+    const target = hit && hit.closest ? hit.closest('.fav-card') : null;
+    if (!target || target === favDragState.el || !grid.contains(target)) return;
+    const now = Date.now();
+    if (target === favDragState.lastSwappedTarget && (now - favDragState.lastSwapAt) < 80) return;
+    if (moveFavCardInGrid(grid, favDragState.el, target)){
+      favDragState.lastSwappedTarget = target;
+      favDragState.lastSwapAt = now;
+      favDragState.moved = true;
+    }
+  });
+
+  const endTouchDrag = (e, cancelled) => {
+    if (!favDragState || favDragState.mode !== 'touch' || e.pointerId !== favDragState.pointerId) return;
+    const moved = favDragState.moved;
+    finishFavDragClasses(grid);
+    favDragState = null;
+    if (moved) favSuppressClickUntil = Date.now() + 250;
+    if (cancelled){
+      favPendingRender = false;
+      renderFavorites();
+      return;
+    }
+    if (moved){
+      const visibleOrder = [...grid.querySelectorAll('.fav-card')].map(c => c.dataset.key);
+      const prevFavs = (state.favorites || []).slice();
+      const nextFavs = mergeFavoriteOrder(prevFavs, visibleOrder);
+      if (!sameStringOrder(prevFavs, nextFavs)){
+        void commitFavoriteOrder(nextFavs, prevFavs);
+      }
+    }
+    if (favPendingRender){
+      favPendingRender = false;
+      renderFavorites();
+    }
+  };
+  grid.addEventListener('pointerup', e => endTouchDrag(e, false));
+  grid.addEventListener('pointercancel', e => endTouchDrag(e, true));
+}
+
 function renderFavorites(){
+  if (favDragState){
+    favPendingRender = true;
+    return;
+  }
   const section = document.getElementById('favSection');
   const favs = state.favorites || [];
   const found = state.models.filter(m => favs.includes(m.key));
   if (!favs.length || !found.length){ section.style.display = 'none'; return; }
   section.style.display = '';
-  document.getElementById('favCount').textContent = `${found.length} 个已配置模型`;
-  // 按配置的顺序展示，用户自己排的优先级最准
-  const ordered = favs.map(k => found.find(m => m.key === k)).filter(Boolean);
-  document.getElementById('favGrid').innerHTML = ordered.map(m => {
+  // 按配置的顺序展示并去重，用户自己排的优先级最准
+  const seen = new Set();
+  const ordered = [];
+  for (const k of favs){
+    if (seen.has(k)) continue;
+    seen.add(k);
+    const m = found.find(x => x.key === k);
+    if (m) ordered.push(m);
+  }
+  document.getElementById('favCount').textContent = `${ordered.length} 个已配置模型`;
+  const canDrag = ordered.length > 1;
+  const dragTip = document.getElementById('favDragTip');
+  if (dragTip) dragTip.style.display = canDrag ? '' : 'none';
+  const grid = document.getElementById('favGrid');
+  bindFavoriteGridEvents(grid);
+  grid.innerHTML = ordered.map(m => {
     const sites = Object.keys(m.by_site || {}).length;
     return `
-    <div class="fav-card" data-key="${escapeHtml(m.key)}">
-      <div class="n">${escapeHtml(m.display)}</div>
+    <div class="fav-card" data-key="${escapeHtml(m.key)}" tabindex="0" draggable="${canDrag ? 'true' : 'false'}">
+      <div class="fav-card-top">
+        <div class="n">${escapeHtml(m.display)}</div>
+        ${canDrag ? '<span class="fav-grip" aria-hidden="true" title="拖动调整顺序">⋮⋮</span>' : ''}
+      </div>
       <div class="fav-prices">
         <div><span class="l">最低输入</span><span class="v">${m.min_input != null ? money(m.min_input) : '—'}</span></div>
         <div><span class="l">最低输出</span><span class="v">${m.min_output != null ? money(m.min_output) : '—'}</span></div>
@@ -1781,9 +2090,6 @@ function renderFavorites(){
       </div>
     </div>`;
   }).join('');
-  document.querySelectorAll('#favGrid .fav-card').forEach(el => {
-    el.addEventListener('click', () => openModelDetail(el.dataset.key));
-  });
 }
 
 /* ==========================================================================
@@ -4390,6 +4696,8 @@ function openFavoriteConfig(){
     const msg = document.getElementById('favMsg');
     if (!res.ok){ msg.innerHTML = `<div class="err">保存失败：${escapeHtml(res.error || '')}</div>`; return; }
     msg.innerHTML = `<div class="ok">已保存 ${selected.size} 个常用模型</div>`;
+    favOrderVersion++;
+    setFavStatus('');
     state.favorites = [...selected];
     localStorage.setItem('rp.favorites', JSON.stringify(state.favorites));
     renderFavorites();
